@@ -81,7 +81,8 @@ mod imp {
     use super::*;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, POINT, SIZE};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, POINT, SIZE};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
@@ -89,10 +90,30 @@ mod imp {
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, UpdateLayeredWindow, GWL_EXSTYLE, MF_CHECKED,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST,
+        GetWindowThreadProcessId, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TrackPopupMenu, UpdateLayeredWindow, GWL_EXSTYLE,
+        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
+
+    /// Стили, без которых плеер не работает (прозрачность, без фокуса, без иконки в панели задач).
+    const EX_ADD: u32 = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+
+    /// Короткий лог ошибок (первые 20) рядом с config.json.
+    fn log(msg: &str) {
+        if LOGGED.fetch_add(1, Ordering::Relaxed) >= 20 {
+            return;
+        }
+        let p = crate::config::config_path().with_file_name("log.txt");
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     fn hwnd_of(w: &Window) -> Option<HWND> {
@@ -121,14 +142,25 @@ mod imp {
         pub fn new(window: &Window) -> Option<Surface> {
             let hwnd = hwnd_of(window)?;
             unsafe {
-                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let add = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | add as isize);
                 let dc = CreateCompatibleDC(null_mut());
                 if dc.is_null() {
                     return None;
                 }
-                Some(Surface { hwnd, dc, bmp: null_mut(), old: null_mut(), bits: null_mut(), w: 0, h: 0 })
+                let s = Surface { hwnd, dc, bmp: null_mut(), old: null_mut(), bits: null_mut(), w: 0, h: 0 };
+                s.ensure_styles();
+                Some(s)
+            }
+        }
+
+        /// winit сам перезаписывает стили окна при любом изменении своих флагов (например, при показе окна)
+        /// и стирает прозрачность. Поэтому перед каждым кадром проверяем стили и возвращаем нужные.
+        fn ensure_styles(&self) {
+            unsafe {
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                if (ex as u32) & EX_ADD != EX_ADD {
+                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | EX_ADD as isize);
+                    SetWindowPos(self.hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
             }
         }
 
@@ -173,7 +205,9 @@ mod imp {
         /// Выводит картинку (premultiplied RGBA) в окно, позиция окна не меняется.
         pub fn present(&mut self, pm: &Pixmap) {
             let (w, h) = (pm.width() as i32, pm.height() as i32);
+            self.ensure_styles();
             if !self.ensure(w, h) {
+                log("не удалось создать буфер кадра (CreateDIBSection)");
                 return;
             }
             let src = pm.data();
@@ -188,7 +222,10 @@ mod imp {
                 let size = SIZE { cx: w, cy: h };
                 let origin = POINT { x: 0, y: 0 };
                 let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-                UpdateLayeredWindow(self.hwnd, null_mut(), null(), &size, self.dc, &origin, 0, &blend, ULW_ALPHA);
+                let ok = UpdateLayeredWindow(self.hwnd, null_mut(), null(), &size, self.dc, &origin, 0, &blend, ULW_ALPHA);
+                if ok == 0 {
+                    log(&format!("UpdateLayeredWindow не сработал, код ошибки {}", GetLastError()));
+                }
             }
         }
     }
